@@ -58,7 +58,7 @@ def subem_check(prediction, golden_answers):
             break
     return score
 
-
+# <answer>...</answer> 태그 안에 있는 답변을 추출하는 함수
 def extract_solution(solution_str):
     """Extract the equation from the solution string."""
     # Remove everything before the first "Assistant:"
@@ -82,6 +82,8 @@ def extract_solution(solution_str):
     return matches[-1].group(1).strip()
 
 
+# 실제 보상함수
+# answer가 없으면 0, EM이 맞으면 score=1, 틀리면 format_score=0
 def compute_score_em(solution_str, ground_truth, method='strict', format_score=0., score=1.):
     """The scoring function for exact match (EM).
 
