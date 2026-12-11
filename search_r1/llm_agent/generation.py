@@ -10,6 +10,11 @@ from verl.utils.tracking import Tracking
 import shutil
 import requests
 
+# 검색 행동: 일반 쿼리 <search>, 가설 문서 쿼리 <search_hyde>
+SEARCH_ACTIONS = ('search', 'search_hyde')
+ACTION_CLOSE_RE = re.compile(r'</(?:search_hyde|search|answer)>')
+
+
 @dataclass
 class GenerationConfig:
     max_turns: int
@@ -58,12 +63,9 @@ class LLMGenerationManager:
             skip_special_tokens=True
         )
 
-        responses_str = [resp.split('</search>')[0] + '</search>'
-                 if '</search>' in resp 
-                 else resp.split('</answer>')[0] + '</answer>'
-                 if '</answer>' in resp 
-                 else resp
-                 for resp in responses_str]
+        # 가장 먼저 닫힌 행동 태그(</search>, </search_hyde>, </answer>)에서 자른다
+        responses_str = [resp[:m.end()] if (m := ACTION_CLOSE_RE.search(resp)) else resp
+                         for resp in responses_str]
 
         if self.config.no_think_rl:
             raise ValueError('stop')
@@ -367,12 +369,13 @@ class LLMGenerationManager:
         cur_actions, contents = self.postprocess_predictions(predictions)
         next_obs, dones, valid_action, is_search = [], [], [], []
         
-        search_queries = [content for action, content in zip(cur_actions, contents) if action == 'search']
+        # <search> 와 <search_hyde> 모두 같은 검색 엔진으로 보낸다 (HyDE 는 가설 문서를 쿼리로 쓴다)
+        search_queries = [content for action, content in zip(cur_actions, contents) if action in SEARCH_ACTIONS]
         if do_search:
             search_results = self.batch_search(search_queries)
-            assert len(search_results) == sum([1 for action in cur_actions if action == 'search'])
+            assert len(search_results) == sum([1 for action in cur_actions if action in SEARCH_ACTIONS])
         else:
-            search_results = [''] * sum([1 for action in cur_actions if action == 'search'])
+            search_results = [''] * sum([1 for action in cur_actions if action in SEARCH_ACTIONS])
 
         for i, (action, active) in enumerate(zip(cur_actions, active_mask)):
             
@@ -387,14 +390,15 @@ class LLMGenerationManager:
                     dones.append(1)
                     valid_action.append(1)
                     is_search.append(0)
-                elif action == 'search':
+                elif action in SEARCH_ACTIONS:
                     next_obs.append(f'\n\n<information>{search_results.pop(0).strip()}</information>\n\n')
                     dones.append(0)
                     valid_action.append(1)
                     is_search.append(1)
                 else:
                     next_obs.append(f'\nMy previous action is invalid. \
-If I want to search, I should put the query between <search> and </search>. \
+If I want to search, I should put the query between <search> and </search>, \
+or a hypothetical passage between <search_hyde> and </search_hyde>. \
 If I want to give the final answer, I should put the answer between <answer> and </answer>. Let me try again.\n')
                     dones.append(0)
                     valid_action.append(0)
@@ -419,7 +423,7 @@ If I want to give the final answer, I should put the answer between <answer> and
                 
         for prediction in predictions:
             if isinstance(prediction, str): # for llm output
-                pattern = r'<(search|answer)>(.*?)</\1>'
+                pattern = r'<(search_hyde|search|answer)>(.*?)</\1>'
                 match = re.search(pattern, prediction, re.DOTALL)
                 if match:
                     content = match.group(2).strip()  # Return only the content inside the tags

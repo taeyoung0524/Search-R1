@@ -23,6 +23,18 @@ After reasoning, if you find you lack some knowledge, you can call a search engi
 You can search as many times as your want. \
 If you find no further external knowledge needed, you can directly provide the answer inside <answer> and </answer>, without detailed illustrations. For example, <answer> Beijing </answer>. Question: {question}\n"""
 
+# search_hyde 로 학습한 모델이면 True: 학습 데이터의 hyde 프롬프트와 똑같이 맞춘다
+USE_HYDE = True
+if USE_HYDE:
+    prompt = f"""Answer the given question. \
+You must conduct reasoning inside <think> and </think> first every time you get new information. \
+After reasoning, if you find you lack some knowledge, you can call a search engine in one of two ways. \
+You can write a short query as <search> query </search>, \
+or you can write a short hypothetical passage that would answer the question as <search_hyde> passage </search_hyde>. \
+Either way, it will return the top searched results between <information> and </information>. \
+You can search as many times as your want. \
+If you find no further external knowledge needed, you can directly provide the answer inside <answer> and </answer>, without detailed illustrations. For example, <answer> Beijing </answer>. Question: {question}\n"""
+
 # Initialize the tokenizer and model
 tokenizer = transformers.AutoTokenizer.from_pretrained(model_id)
 model = transformers.AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
@@ -51,10 +63,11 @@ class StopOnSequence(transformers.StoppingCriteria):
 
 def get_query(text):
     import re
-    pattern = re.compile(r"<search>(.*?)</search>", re.DOTALL)
+    # <search> 와 <search_hyde> 중 마지막 검색을 쓴다
+    pattern = re.compile(r"<(search_hyde|search)>(.*?)</\1>", re.DOTALL)
     matches = pattern.findall(text)
     if matches:
-        return matches[-1]
+        return matches[-1][1]
     else:
         return None
 
@@ -80,7 +93,7 @@ def search(query: str):
 
 
 # Initialize the stopping criteria
-target_sequences = ["</search>", " </search>", "</search>\n", " </search>\n", "</search>\n\n", " </search>\n\n"]
+target_sequences = [f"{sp}</{tag}>{nl}" for tag in ("search", "search_hyde") for sp in ("", " ") for nl in ("", "\n", "\n\n")]
 stopping_criteria = transformers.StoppingCriteriaList([StopOnSequence(target_sequences, tokenizer)])
 
 cnt = 0
@@ -115,7 +128,7 @@ while True:
     generated_tokens = outputs[0][input_ids.shape[1]:]
     output_text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
     
-    tmp_query = get_query(tokenizer.decode(outputs[0], skip_special_tokens=True))
+    tmp_query = get_query(output_text)  # 프롬프트 예시 태그를 읽지 않도록 이번 생성분만 본다
     if tmp_query:
         # print(f'searching "{tmp_query}"...')
         search_results = search(tmp_query)
