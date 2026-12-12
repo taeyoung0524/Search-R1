@@ -159,6 +159,9 @@ reward_cfg:
   tau_d: 0.66
   doc_key_chars: 300
 
+# 허용할 검색 행동: search (<search>만) | search_hyde (<search_hyde>만) | both (둘 다)
+search_mode: both
+
 retriever:
   url: "http://127.0.0.1:8000/retrieve"
   topk: 3

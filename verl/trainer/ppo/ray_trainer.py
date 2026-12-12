@@ -452,6 +452,7 @@ class RayPPOTrainer(object):
             no_think_rl=self.config.algorithm.no_think_rl,
             search_url = self.config.retriever.url,
             topk = self.config.retriever.topk,
+            search_mode = self.config.get('search_mode', 'both'),
         )
 
         # Agent config preparation
@@ -683,6 +684,7 @@ class RayPPOTrainer(object):
             no_think_rl=self.config.algorithm.no_think_rl,
             search_url = self.config.retriever.url,
             topk = self.config.retriever.topk,
+            search_mode = self.config.get('search_mode', 'both'),
         )
 
         generation_manager = LLMGenerationManager(
