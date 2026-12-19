@@ -22,6 +22,7 @@ import re
 import numpy as np
 
 from verl.utils.reward_score import qa_gate
+from verl.trainer.ppo import rollout_dump
 
 QA_DATA_SOURCES = ['nq', 'triviaqa', 'popqa', 'hotpotqa', '2wikimultihopqa', 'musique', 'bamboogle']
 
@@ -57,6 +58,7 @@ class RewardManager():
         self.num_examine = num_examine  # the number of batches of decoded responses to print to the console
         self.cfg = qa_gate.RewardConfig(**(reward_cfg or {}))
         self.last_stats = {}
+        self.last_records = []   # 문항당 한 줄 (rollout dump, 세부 지표용)
 
     def _decode(self, ids):
         return self.tokenizer.decode(ids, skip_special_tokens=True)
@@ -70,6 +72,7 @@ class RewardManager():
         reward_tensor = torch.zeros_like(data.batch['responses'], dtype=torch.float32)
 
         responses, ground_truths, response_ids_list, valid_lengths = [], [], [], []
+        data_sources, prompt_texts, row_indices, extra_indices = [], [], [], []
         for i in range(len(data)):
             data_item = data[i]  # DataProtoItem
             data_source = data_item.non_tensor_batch['data_source']
@@ -84,6 +87,15 @@ class RewardManager():
             ground_truths.append(data_item.non_tensor_batch['reward_model']['ground_truth'])
             response_ids_list.append(valid_response_ids)
             valid_lengths.append(valid_response_length)
+
+            # 덤프용: 프롬프트(왼쪽 패딩 제외, 특수 토큰 유지 -> "Question:" 뒤를 <|im_end|> 앞에서 자름)
+            prompt_ids = data_item.batch['prompts']
+            prompt_mask = data_item.batch['attention_mask'][:prompt_length].bool()
+            prompt_texts.append(self.tokenizer.decode(prompt_ids[prompt_mask].tolist(), skip_special_tokens=False))
+            data_sources.append(data_source)
+            row_indices.append(data_item.non_tensor_batch.get('row_index'))
+            extra = data_item.non_tensor_batch.get('extra_info')
+            extra_indices.append(extra.get('index') if isinstance(extra, dict) else data_item.non_tensor_batch.get('index'))
 
         group_ids = None
         if 'uid' in data.non_tensor_batch:
@@ -107,7 +119,14 @@ class RewardManager():
                     lo = pos
                 reward_tensor[i, pos] += s.cost
 
+        self.last_records = [
+            rollout_dump.make_record(res, responses[i], data_sources[i], ground_truths[i], prompt_texts[i],
+                                     row_index=None if row_indices[i] is None else int(row_indices[i]),
+                                     extra_index=extra_indices[i])
+            for i, res in enumerate(results)
+        ]
         self.last_stats = qa_gate.summarize(results)
+        self.last_stats.update(rollout_dump.detail_metrics(self.last_records))
 
         for i in range(min(self.num_examine, len(results))):
             r = results[i]

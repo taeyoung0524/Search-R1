@@ -198,6 +198,11 @@ trainer:
     patience: 3                   # 평가 몇 번 연속 개선 없으면 중단
     min_delta: 0.0
     save_best: true               # 최고 점수 갱신 시 체크포인트를 best/ 에 덮어써서 저장
+  rollout_dump:                   # 문항당 한 줄 jsonl 로 응답 저장
+    enable: false
+    dir: null                     # null 이면 ${trainer.default_local_dir}/rollouts
+    train: true                   # 학습 스텝마다 train_step{N}.jsonl
+    val: true                     # 검증마다 val_step{N}.jsonl
 
 max_turns: 10
 do_search: true

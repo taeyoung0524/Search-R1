@@ -38,6 +38,7 @@ from verl.single_controller.ray import RayResourcePool, RayWorkerGroup, RayClass
 from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.early_stopping import EarlyStopper, add_mean_test_score
+from verl.trainer.ppo import rollout_dump
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 
 import re
@@ -442,6 +443,7 @@ class RayPPOTrainer(object):
         import torch
         reward_tensor_lst = []
         data_source_lst = []
+        val_records = []
 
         gen_config = GenerationConfig(
             max_turns=self.config.max_turns,
@@ -493,6 +495,7 @@ class RayPPOTrainer(object):
                 # evaluate using reward_function
                 # for certain reward function (e.g. sandbox), the generation can overlap with reward
                 reward_tensor = self.val_reward_fn(test_batch)
+                val_records.extend(getattr(self.val_reward_fn, 'last_records', []))
 
                 reward_tensor_lst.append(reward_tensor)
                 data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
@@ -527,6 +530,7 @@ class RayPPOTrainer(object):
                     # evaluate using reward_function
                     # for certain reward function (e.g. sandbox), the generation can overlap with reward
                     reward_tensor = self.val_reward_fn(test_batch)
+                    val_records.extend(getattr(self.val_reward_fn, 'last_records', []))
 
                     reward_tensor_lst.append(reward_tensor)
                     data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
@@ -546,8 +550,26 @@ class RayPPOTrainer(object):
         for data_source, rewards in data_source_reward.items():
             metric_dict[f'val/test_score/{data_source}'] = np.mean(rewards)
         add_mean_test_score(metric_dict)
+        metric_dict.update(rollout_dump.detail_metrics(val_records, prefix='val/'))
+        # 검증 데이터로더는 shuffle=False 라서 index 는 검증 파일의 행 번호(row_index)를 쓴다
+        self._dump_rollouts('val', val_records, use_row_index=True)
 
         return metric_dict
+
+    def _rollout_dump_dir(self, split):
+        """trainer.rollout_dump 가 켜져 있고 split(train/val) 저장이 허용되면 저장 폴더, 아니면 None."""
+        cfg = self.config.trainer.get('rollout_dump', None)
+        if cfg is None or not cfg.get('enable', False) or not cfg.get(split, True):
+            return None
+        return cfg.get('dir', None) or os.path.join(self.config.trainer.default_local_dir, 'rollouts')
+
+    def _dump_rollouts(self, split, records, use_row_index):
+        out_dir = self._rollout_dump_dir(split)
+        if out_dir is None or not records:
+            return
+        path = os.path.join(out_dir, f'{split}_step{self.global_steps}.jsonl')
+        rollout_dump.write_jsonl(path, rollout_dump.with_index(records, use_row_index))
+        print(f'[rollout_dump] {len(records)} rows -> {path}')
 
 
     def init_workers(self):
@@ -834,6 +856,12 @@ class RayPPOTrainer(object):
                         reward_tensor = self.reward_fn(batch)
                         batch.batch['token_level_scores'] = reward_tensor
                         metrics.update(getattr(self.reward_fn, 'last_stats', {}))
+                        # 학습 데이터로더는 셔플하므로 index 는 extra_info.index (row_index 도 같이 저장)
+                        # _balance_batch 로 순서가 섞였으니 같은 문항끼리 모이도록 행 번호로 정렬
+                        if self._rollout_dump_dir('train') is not None:
+                            train_records = sorted(getattr(self.reward_fn, 'last_records', []),
+                                                   key=lambda r: (r['row_index'] is None, r['row_index'] or 0))
+                            self._dump_rollouts('train', train_records, use_row_index=False)
 
                         # compute rewards. apply_kl_penalty if available
                         if not self.config.actor_rollout_ref.actor.use_kl_loss:
