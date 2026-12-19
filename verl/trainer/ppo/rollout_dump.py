@@ -74,6 +74,7 @@ def make_record(result, response: str, data_source: str, ground_truth, prompt_te
         'answer': parsed.answer,
         'em': int(result.em),
         'format_ok': int(parsed.format_ok),
+        'invalid_actions': int(getattr(parsed, 'invalid_actions', 0)),   # 잘못된 행동 안내문 수 (>0 이면 F=0)
         'F': int(parsed.format_ok),
         'N': parsed.n,
         'N_dup': parsed.n_dup,

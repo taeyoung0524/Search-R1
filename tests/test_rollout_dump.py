@@ -125,6 +125,19 @@ class TestRecord(unittest.TestCase):
         recs = rd.with_index(self.recs, use_row_index=False)
         self.assertEqual([r['index'] for r in recs], [0, 1, 2, 3, 4])
 
+    def test_invalid_action_guide(self):
+        guide = ('\nMy previous action is invalid. If I want to search, I should put the query between '
+                 '<search> and </search>. If I want to give the final answer, I should put the answer between '
+                 '<answer> and </answer>. Let me try again.\n')
+        resp = '<think>a</think>oops' + guide + '<think>b</think><answer> Paris </answer>'
+        res = qa_gate.score_batch([resp], [{'target': ['Paris']}], None, qa_gate.RewardConfig())[0]
+        r = rd.make_record(res, resp, 'nq', {'target': ['Paris']}, PROMPT)
+        self.assertEqual((r['invalid_actions'], r['format_ok'], r['num_search'], r['actions']), (1, 0, 0, []))
+        self.assertEqual((r['answer'], r['em']), ('Paris', 1))
+        self.assertEqual(r['response'], resp)        # 저장하는 응답은 원문 그대로
+        self.assertEqual(rd.detail_metrics([r]), {'reward/em/no_search': 1.0, 'reward/combo_ratio/no_search': 1.0})
+        self.assertEqual(self.recs[0]['invalid_actions'], 0)
+
     def test_numpy_like_values_are_converted(self):
         class Arr(list):
             def tolist(self):
