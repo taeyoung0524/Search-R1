@@ -192,6 +192,12 @@ trainer:
   critic_warmup: 0
   default_hdfs_dir: ~/experiments/gsm8k/ppo/${trainer.experiment_name}
   default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}
+  early_stopping:
+    enable: false
+    metric: val/test_score/mean   # 이 값이 클수록 좋음
+    patience: 3                   # 평가 몇 번 연속 개선 없으면 중단
+    min_delta: 0.0
+    save_best: true               # 최고 점수 갱신 시 체크포인트를 best/ 에 덮어써서 저장
 
 max_turns: 10
 do_search: true

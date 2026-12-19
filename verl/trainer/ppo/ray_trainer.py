@@ -37,6 +37,7 @@ from verl.single_controller.base import Worker
 from verl.single_controller.ray import RayResourcePool, RayWorkerGroup, RayClassWithInitArgs
 from verl.single_controller.ray.base import create_colocated_worker_cls
 from verl.trainer.ppo import core_algos
+from verl.trainer.ppo.early_stopping import EarlyStopper, add_mean_test_score
 from verl.utils.seqlen_balancing import get_seqlen_balanced_partitions, log_seqlen_unbalance
 
 import re
@@ -544,6 +545,7 @@ class RayPPOTrainer(object):
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
             metric_dict[f'val/test_score/{data_source}'] = np.mean(rewards)
+        add_mean_test_score(metric_dict)
 
         return metric_dict
 
@@ -635,6 +637,36 @@ class RayPPOTrainer(object):
                 self.config.trainer.default_hdfs_dir, 'critic')
             self.critic_wg.save_checkpoint(critic_local_path, critic_remote_path)
 
+    def _save_best_checkpoint(self):
+        """Overwrite default_local_dir/best/ with the current actor (critic is not saved)."""
+        import shutil
+        best_dir = os.path.join(self.config.trainer.default_local_dir, 'best')
+        if os.path.isdir(best_dir):
+            shutil.rmtree(best_dir)
+        self.actor_rollout_wg.save_checkpoint(os.path.join(best_dir, 'actor'), None)
+
+    def _early_stop_update(self, val_metrics, metrics):
+        """Update early stopping with one validation result. Returns True if training should stop."""
+        if self.early_stopper is None:
+            return False
+        es_cfg = self.config.trainer.early_stopping
+        improved, should_stop = self.early_stopper.update(self.global_steps, val_metrics)
+        if improved and es_cfg.get('save_best', True):
+            self._save_best_checkpoint()
+        metrics.update(self.early_stopper.log_metrics())
+        return should_stop
+
+    def _early_stop_finish(self, stopped_early):
+        """Print a one-line summary and write default_local_dir/summary.json."""
+        if self.early_stopper is None:
+            return
+        summary = self.early_stopper.summary(stopped_early)
+        print('[early_stop] ' + json.dumps(summary, ensure_ascii=False))
+        out_dir = self.config.trainer.default_local_dir
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, 'summary.json'), 'w', encoding='utf-8') as f:
+            json.dump(summary, f, ensure_ascii=False, indent=2)
+
     def _balance_batch(self, batch: DataProto, metrics, logging_prefix='global_seqlen'):
         """Reorder the data on single controller such that each dp rank gets similar total tokens"""
         attention_mask = batch.batch['attention_mask']
@@ -661,13 +693,25 @@ class RayPPOTrainer(object):
 
         logger = self.logger
         self.global_steps = 0
+
+        es_cfg = self.config.trainer.get('early_stopping', None)
+        self.early_stopper = None
+        if es_cfg is not None and es_cfg.get('enable', False) and self.val_reward_fn is not None:
+            self.early_stopper = EarlyStopper(metric=es_cfg.get('metric', 'val/test_score/mean'),
+                                              patience=es_cfg.get('patience', 3),
+                                              min_delta=es_cfg.get('min_delta', 0.0))
+
         # perform validation before training
         # currently, we only support validation using the reward_function.
         if self.val_reward_fn is not None and self.config.trainer.get('val_before_train', True):
             val_metrics = self._validate()
             pprint(f'Initial validation metrics: {val_metrics}')
+            should_stop = self._early_stop_update(val_metrics, val_metrics)
             logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get('val_only', False):
+                return
+            if should_stop:
+                self._early_stop_finish(stopped_early=True)
                 return
 
         # we start from step 1
@@ -825,11 +869,13 @@ class RayPPOTrainer(object):
                         metrics.update(actor_output_metrics)
 
                     # validate
+                    should_stop = False
                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and \
                         self.global_steps % self.config.trainer.test_freq == 0:
                         with _timer('testing', timing_raw):
                             val_metrics: dict = self._validate()
                         metrics.update(val_metrics)
+                        should_stop = self._early_stop_update(val_metrics, metrics)
 
                     if self.config.trainer.save_freq > 0 and \
                             self.global_steps % self.config.trainer.save_freq == 0:
@@ -843,6 +889,12 @@ class RayPPOTrainer(object):
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)
 
+                if should_stop:
+                    print(f'[early_stop] no improvement in {self.early_stopper.bad_count} validations, '
+                          f'stopping at step {self.global_steps}')
+                    self._early_stop_finish(stopped_early=True)
+                    return
+
                 self.global_steps += 1
 
                 if self.global_steps >= self.total_training_steps:
@@ -851,8 +903,12 @@ class RayPPOTrainer(object):
                     if self.val_reward_fn is not None:
                         val_metrics = self._validate()
                         pprint(f'Final validation metrics: {val_metrics}')
+                        self._early_stop_update(val_metrics, val_metrics)
                         logger.log(data=val_metrics, step=self.global_steps)
+                    self._early_stop_finish(stopped_early=False)
                     return
+
+        self._early_stop_finish(stopped_early=False)
     
     def _create_loss_mask(self, batch, metrics):
         """Create loss mask for state tokens."""
