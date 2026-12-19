@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .tensor_helper import TensorHelper, TensorConfig
 from verl import DataProto
 from verl.utils.tracking import Tracking
+from verl.utils.reward_score.qa_gate import INVALID_ACTION_START, INVALID_ACTION_END
 import shutil
 import requests
 
@@ -422,10 +423,11 @@ class LLMGenerationManager:
             'search_hyde': 'put a hypothetical passage between <search_hyde> and </search_hyde>',
         }
         search_hint = ', or '.join(how[a] for a in self.allowed_search)
-        return ('\nMy previous action is invalid. '
-                f'If I want to search, I should {search_hint}. '
+        # 시작/끝 문구는 qa_gate 가 채점 전에 이 안내문을 지울 때 쓰는 상수와 같아야 한다
+        return (INVALID_ACTION_START
+                + f'If I want to search, I should {search_hint}. '
                 'If I want to give the final answer, I should put the answer between <answer> and </answer>. '
-                'Let me try again.\n')
+                + INVALID_ACTION_END)
 
     def postprocess_predictions(self, predictions: List[Any]) -> Tuple[List[int], List[bool]]:
         """

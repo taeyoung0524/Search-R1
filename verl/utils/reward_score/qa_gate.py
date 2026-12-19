@@ -41,6 +41,15 @@ _PUNCT = set(string.punctuation)
 # 검색을 닫는 태그. 턴 보상을 줄 토큰 위치를 찾을 때 쓴다
 CLOSE_SEARCH_RE = re.compile(r'</search(?:_hyde)?>')
 
+# 롤아웃이 잘못된 행동 뒤에 끼워 넣는 안내문 (search_r1/llm_agent/generation.py 가 이 상수로 만든다).
+# 안내문 안에 "<search> and </search>", "<answer> and </answer>" 가 글자 그대로 있어서
+# 블록을 찾기 전에 지워야 한다. 응답 길이 제한으로 끝이 잘린 안내문도 지운다.
+INVALID_ACTION_START = '\nMy previous action is invalid. '
+INVALID_ACTION_END = 'Let me try again.\n'
+_INVALID_ACTION_RE = re.compile(
+    re.escape(INVALID_ACTION_START.strip()) + r'.*?(?:' + re.escape(INVALID_ACTION_END.strip()) + r'|\Z)',
+    re.DOTALL)
+
 
 @dataclass
 class RewardConfig:
@@ -89,6 +98,7 @@ class ParsedResponse:
     format_ok: int
     answer: Optional[str]
     searches: List[SearchCall] = field(default_factory=list)
+    invalid_actions: int = 0     # 응답에 끼어 있던 잘못된 행동 안내문 수 (1개 이상이면 F=0)
 
     @property
     def n(self) -> int:
@@ -123,22 +133,37 @@ def em_check(prediction: Optional[str], golden_answers) -> int:
 
 # ---------------------------------------------------------------- 파싱
 
+def mask_invalid_action_messages(response: str):
+    """안내문을 같은 길이의 공백으로 바꾼다. 위치가 그대로라서 close_count 는 원문 기준으로 센다
+    (RewardManager 가 원문 토큰에서 닫는 태그 개수로 턴 보상 위치를 찾기 때문). (바꾼 문자열, 안내문 수)"""
+    count = 0
+
+    def blank(m):
+        nonlocal count
+        count += 1
+        return ' ' * len(m.group(0))
+    return _INVALID_ACTION_RE.sub(blank, response), count
+
+
 def parse_response(response: str) -> ParsedResponse:
     """응답 텍스트를 블록으로 나누고 형식 F, 답, 검색 목록을 뽑는다."""
+    raw = response
+    response, invalid_actions = mask_invalid_action_messages(raw)
     letters = []
     free_text = False
     pos = 0
     blocks = []
     for m in _BLOCK_RE.finditer(response):
         if response[pos:m.start()].strip():
-            free_text = True   # 태그 밖 자유 텍스트 (잘못된 행동 안내문 포함)
+            free_text = True   # 태그 밖 자유 텍스트
         blocks.append((m.group(1), m.group(2), m.end()))
         letters.append(_TAG_LETTER[m.group(1)])
         pos = m.end()
     if response[pos:].strip():
         free_text = True
 
-    format_ok = int((not free_text) and bool(_FORMAT_RE.match(''.join(letters))))
+    # 안내문이 있었으면 (= 잘못된 행동을 했으면) F=0
+    format_ok = int((not free_text) and not invalid_actions and bool(_FORMAT_RE.match(''.join(letters))))
 
     answers = [c for t, c, _ in blocks if t == 'answer']
     answer = answers[-1].strip() if answers else None
@@ -149,9 +174,9 @@ def parse_response(response: str) -> ParsedResponse:
             info = ''
             if i + 1 < len(blocks) and blocks[i + 1][0] == 'information':
                 info = blocks[i + 1][1]
-            close_count = len(CLOSE_SEARCH_RE.findall(response[:end]))
+            close_count = len(CLOSE_SEARCH_RE.findall(raw[:end]))
             searches.append(SearchCall(tag=tag, query=content.strip(), info=info, close_count=close_count))
-    return ParsedResponse(format_ok=format_ok, answer=answer, searches=searches)
+    return ParsedResponse(format_ok=format_ok, answer=answer, searches=searches, invalid_actions=invalid_actions)
 
 
 def _query_tokens(q: str) -> set:
