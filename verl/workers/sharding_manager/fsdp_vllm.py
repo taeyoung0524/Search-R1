@@ -52,7 +52,9 @@ class FSDPVLLMShardingManager(BaseShardingManager):
         if full_params:
             FSDP.set_state_dict_type(self.module,
                                      state_dict_type=StateDictType.FULL_STATE_DICT,
-                                     state_dict_config=FullStateDictConfig())
+                                     # 임시 전체 가중치 사본을 GPU 가 아니라 CPU 에 만든다 (3B fp32 면 약 12GB 절약).
+                                     # vLLM 의 load_weights 가 copy_ 로 자기 GPU 파라미터에 복사하므로 CPU 텐서여도 된다
+                                     state_dict_config=FullStateDictConfig(offload_to_cpu=True, rank0_only=False))
         else:
             FSDP.set_state_dict_type(self.module,
                                      state_dict_type=StateDictType.SHARDED_STATE_DICT,
