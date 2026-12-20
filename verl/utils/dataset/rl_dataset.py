@@ -99,7 +99,9 @@ class RLHFDataset(Dataset):
             # read parquet files and cache
             dataframe = pd.read_parquet(parquet_file)
             dataframes.append(dataframe)
-        self.dataframe = pd.concat(dataframes)
+        # 행 번호(0부터)를 인덱스로 둔다. data.*_data_num 으로 sample 해도 원래 행 번호가 남아서
+        # rollout dump 의 index 로 쓴다 (실험 간 같은 문항 맞추기)
+        self.dataframe = pd.concat(dataframes).reset_index(drop=True)
 
         print(f'original dataset len: {len(self.dataframe)}')
 
@@ -122,6 +124,7 @@ class RLHFDataset(Dataset):
         Note that we also return the raw_input_ids so that it can be combined with other chat template
         """
         row_dict = self.dataframe.iloc[item].to_dict()
+        row_index = int(self.dataframe.index[item])
 
         chat = row_dict.pop(self.prompt_key)
 
@@ -151,5 +154,6 @@ class RLHFDataset(Dataset):
         # add index for each prompt
         index = row_dict.get("extra_info", {}).get("index", 0)
         row_dict["index"] = index
+        row_dict["row_index"] = row_index
 
         return row_dict

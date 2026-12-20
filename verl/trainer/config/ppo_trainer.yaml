@@ -23,6 +23,9 @@ actor_rollout_ref:
     override_config: { }
     enable_gradient_checkpointing: False
     use_remove_padding: False
+    lora_rank: 0                  # > 0 이면 actor 에 LoRA (기본 가중치는 bf16 으로 얼림). 0 이면 전체 학습
+    lora_alpha: null              # null 이면 lora_rank 와 같게 (scale = alpha / r)
+    target_modules: all-linear    # peft target_modules (lm_head 제외 모든 Linear)
   actor:
     strategy: fsdp  # This is for backward-compatibility
     ppo_mini_batch_size: 256
@@ -145,6 +148,23 @@ reward_model:
   final_format_score: 0
   retrieval_score: 0
 
+# 게이트형 턴 단위 보상 ([4주차] 모델 고도화). 예: reward_cfg.variant=cgate
+reward_cfg:
+  variant: A        # A | B | C | cgate | bgate | dgate
+  lambda_f: 0.1     # 형식 오류 페널티 (gate)
+  lambda_b: 0.1     # B: 검색 1회당 페널티
+  mu: 0.1           # C: 중복 검색 페널티
+  beta: 0.2         # W 가중치 (cgate, dgate)
+  gamma: 0.2        # P(N) 가중치 (bgate, dgate). cgate 에서는 자동으로 0
+  n_max: 4
+  n0: 1             # 그룹이 없을 때(PPO, 검증) 무료 검색 수
+  tau_q: 0.8
+  tau_d: 0.66
+  doc_key_chars: 300
+
+# 허용할 검색 행동: search (<search>만) | search_hyde (<search_hyde>만) | both (둘 다)
+search_mode: both
+
 retriever:
   url: "http://127.0.0.1:8000/retrieve"
   topk: 3
@@ -175,6 +195,17 @@ trainer:
   critic_warmup: 0
   default_hdfs_dir: ~/experiments/gsm8k/ppo/${trainer.experiment_name}
   default_local_dir: checkpoints/${trainer.project_name}/${trainer.experiment_name}
+  early_stopping:
+    enable: false
+    metric: val/test_score/mean   # 이 값이 클수록 좋음
+    patience: 3                   # 평가 몇 번 연속 개선 없으면 중단
+    min_delta: 0.0
+    save_best: true               # 최고 점수 갱신 시 체크포인트를 best/ 에 덮어써서 저장
+  rollout_dump:                   # 문항당 한 줄 jsonl 로 응답 저장
+    enable: false
+    dir: null                     # null 이면 ${trainer.default_local_dir}/rollouts
+    train: true                   # 학습 스텝마다 train_step{N}.jsonl
+    val: true                     # 검증마다 val_step{N}.jsonl
 
 max_turns: 10
 do_search: true

@@ -34,6 +34,7 @@ from verl.utils.fsdp_utils import get_fsdp_wrap_policy, offload_fsdp_grad, init_
 from verl.utils.fsdp_utils import offload_fsdp_optimizer, offload_fsdp_param_and_grad, load_fsdp_optimizer, \
     load_fsdp_param_and_grad
 from verl.utils.import_utils import import_external_libs
+from verl.utils.lora import lora_settings, merge_lora_state_dict
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.flops_counter import FlopsCounter
 from verl.workers.sharding_manager.fsdp_ulysses import FSDPUlyssesShardingManager
@@ -129,9 +130,14 @@ class ActorRolloutRefWorker(Worker):
         # TODO(zhangchi.usc1992): 1. support create from random initialized model. 2. Support init with FSDP directly
         self.tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
 
+        # LoRA (actor_rollout_ref.model.lora_rank > 0): 학습하는 actor 에만 붙인다. ref 는 원본 그대로
+        lora = lora_settings(self.config.model) if (self._is_actor and optim_config is not None) else None
+        self._lora = lora
+
         torch_dtype = fsdp_config.get('model_dtype', None)
         if torch_dtype is None:
-            torch_dtype = torch.float32 if self._is_actor else torch.bfloat16
+            # LoRA 면 기본 가중치는 얼리니까 bf16 으로 충분 (학습하는 LoRA 가중치만 아래에서 fp32)
+            torch_dtype = torch.bfloat16 if (lora or not self._is_actor) else torch.float32
         else:
             torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
@@ -171,6 +177,19 @@ class ActorRolloutRefWorker(Worker):
 
             if enable_gradient_checkpointing:
                 actor_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+
+            if lora:
+                # use_reentrant=False 체크포인팅이라 enable_input_require_grads() 없이도 LoRA 로 gradient 가 흐른다
+                from peft import LoraConfig, get_peft_model
+                actor_module = get_peft_model(
+                    actor_module,
+                    LoraConfig(r=lora['r'], lora_alpha=lora['alpha'], lora_dropout=0.0, bias='none',
+                               target_modules=lora['target_modules'], task_type='CAUSAL_LM'))
+                for p in actor_module.parameters():
+                    if p.requires_grad:
+                        p.data = p.data.float()   # 학습하는 LoRA 가중치는 fp32
+                if self.rank == 0:
+                    actor_module.print_trainable_parameters()
         torch.distributed.barrier()
 
         if self.rank == 0:
@@ -189,12 +208,16 @@ class ActorRolloutRefWorker(Worker):
             reduce_dtype = torch.float32
             buffer_dtype = torch.float32
 
-        mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype)
+        # LoRA: peft 가 LoRA 층 입력을 fp32 로 바꿔 dtype 이 섞이지 않도록 FSDP 단위마다 입력을 param_dtype 으로 맞춘다
+        mixed_precision = MixedPrecision(param_dtype=param_dtype, reduce_dtype=reduce_dtype, buffer_dtype=buffer_dtype,
+                                         cast_forward_inputs=bool(lora))
 
         if self._is_ref:
             mixed_precision = None
 
-        auto_wrap_policy = get_fsdp_wrap_policy(module=actor_module, config=fsdp_config.get('wrap_policy', None))
+        # LoRA: 학습하는 LoRA 층을 따로 묶는다 (얼린 bf16 과 학습하는 fp32 가 한 FSDP 묶음에 섞이면 안 됨)
+        auto_wrap_policy = get_fsdp_wrap_policy(module=actor_module, config=fsdp_config.get('wrap_policy', None),
+                                                is_lora=bool(lora))
 
         if self._is_rollout and self.config.rollout.name == 'hf':
             # TODO(zhangchi.usc1992, shengguangming) fix me. Current, auto_wrap_policy causes HFRollout to hang in Gemma
@@ -226,7 +249,7 @@ class ActorRolloutRefWorker(Worker):
         # TODO: add more optimizer args into config
         if self._is_actor:
             from verl.utils.torch_functional import get_constant_schedule_with_warmup
-            actor_optimizer = optim.AdamW(actor_module_fsdp.parameters(),
+            actor_optimizer = optim.AdamW([p for p in actor_module_fsdp.parameters() if p.requires_grad],
                                           lr=optim_config.lr,
                                           betas=optim_config.get('betas', (0.9, 0.999)),
                                           weight_decay=optim_config.get('weight_decay', 1e-2))
@@ -276,10 +299,15 @@ class ActorRolloutRefWorker(Worker):
                                                                inference_engine=rollout.inference_engine,
                                                                model_config=self.actor_model_config,
                                                                full_params='hf' in self.config.rollout.load_format,
-                                                               device_mesh=rollout_device_mesh)
+                                                               device_mesh=rollout_device_mesh,
+                                                               lora_scale=self._lora_scale())
             log_gpu_memory_usage('After building sharding manager', logger=None)
 
         return rollout, rollout_sharding_manager
+
+    def _lora_scale(self):
+        lora = getattr(self, '_lora', None)
+        return lora['alpha'] / lora['r'] if lora else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
@@ -523,7 +551,13 @@ class ActorRolloutRefWorker(Worker):
         if self.rank == 0:
             print(f'Saving actor checkpoint to {local_path}')
             os.makedirs(local_path, exist_ok=True)
-            self.actor_module.save_pretrained(local_path, state_dict=state_dict)
+            if self._lora_scale() is not None:
+                # LoRA: local_path 에는 합친 전체 HF 모델 (평가 코드가 그대로 읽게), lora_adapter/ 에는 어댑터만
+                self.actor_module.save_pretrained(os.path.join(local_path, 'lora_adapter'), state_dict=state_dict)
+                merged = merge_lora_state_dict(state_dict, self._lora_scale())
+                self.actor_module.get_base_model().save_pretrained(local_path, state_dict=merged)
+            else:
+                self.actor_module.save_pretrained(local_path, state_dict=state_dict)
             self.tokenizer.save_pretrained(local_path)
             if hdfs_path is not None:
                 print(f'Uploading actor checkpoint to {hdfs_path}')

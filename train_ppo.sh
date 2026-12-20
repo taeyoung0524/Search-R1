@@ -3,8 +3,11 @@ export DATA_DIR='data/nq_search'
 
 WAND_PROJECT='Search-R1'
 
+# 보상 변형: A | B | C | cgate | bgate | dgate (첫 실험은 cgate)
+export REWARD_VARIANT=${REWARD_VARIANT:-cgate}
+
 export BASE_MODEL='meta-llama/Llama-3.2-3B'
-export EXPERIMENT_NAME=nq-search-r1-ppo-llama3.2-3b-em
+export EXPERIMENT_NAME=nq-search-r1-ppo-llama3.2-3b-em-$REWARD_VARIANT
 # export BASE_MODEL='meta-llama/Llama-3.2-3B-Instruct'
 # export EXPERIMENT_NAME=nq-search-r1-ppo-llama3.2-3b-it-em
 # export BASE_MODEL='meta-llama/Llama-3.1-8B'
@@ -84,7 +87,8 @@ PYTHONUNBUFFERED=1 python3 -m verl.trainer.main_ppo \
     trainer.total_training_steps=1005 \
     trainer.default_hdfs_dir=null \
     trainer.default_local_dir=verl_checkpoints/$EXPERIMENT_NAME \
-    max_turns=2 \
+    max_turns=4 \
+    reward_cfg.variant=$REWARD_VARIANT \
     retriever.url="http://127.0.0.1:8000/retrieve" \
     retriever.topk=3 \
     2>&1 | tee $EXPERIMENT_NAME.log

@@ -7,8 +7,20 @@ from dataclasses import dataclass
 from .tensor_helper import TensorHelper, TensorConfig
 from verl import DataProto
 from verl.utils.tracking import Tracking
+from verl.utils.reward_score.qa_gate import INVALID_ACTION_START, INVALID_ACTION_END
 import shutil
 import requests
+
+# 검색 행동: 일반 쿼리 <search>, 가설 문서 쿼리 <search_hyde>
+SEARCH_ACTIONS = ('search', 'search_hyde')
+# search_mode 별로 허용하는 검색 행동. 허용되지 않은 검색 태그는 잘못된 행동으로 처리한다
+SEARCH_MODES = {
+    'search': ('search',),             # 원래 Search-R1 (실험 1)
+    'search_hyde': ('search_hyde',),   # 가설 문서 검색만 (실험 2)
+    'both': ('search', 'search_hyde'), # 모델이 골라 쓰기 (실험 3)
+}
+ACTION_CLOSE_RE = re.compile(r'</(?:search_hyde|search|answer)>')
+
 
 @dataclass
 class GenerationConfig:
@@ -21,6 +33,7 @@ class GenerationConfig:
     no_think_rl: bool=False
     search_url: str = None
     topk: int = 3
+    search_mode: str = 'both'   # search | search_hyde | both
 
 class LLMGenerationManager:
     def __init__(
@@ -34,6 +47,9 @@ class LLMGenerationManager:
         self.actor_rollout_wg = actor_rollout_wg
         self.config = config
         self.is_validation = is_validation
+        if config.search_mode not in SEARCH_MODES:
+            raise ValueError(f"search_mode must be one of {list(SEARCH_MODES)}, got {config.search_mode!r}")
+        self.allowed_search = SEARCH_MODES[config.search_mode]
 
         self.tensor_fn = TensorHelper(TensorConfig(
             pad_token_id=tokenizer.pad_token_id,
@@ -58,12 +74,9 @@ class LLMGenerationManager:
             skip_special_tokens=True
         )
 
-        responses_str = [resp.split('</search>')[0] + '</search>'
-                 if '</search>' in resp 
-                 else resp.split('</answer>')[0] + '</answer>'
-                 if '</answer>' in resp 
-                 else resp
-                 for resp in responses_str]
+        # 가장 먼저 닫힌 행동 태그(</search>, </search_hyde>, </answer>)에서 자른다
+        responses_str = [resp[:m.end()] if (m := ACTION_CLOSE_RE.search(resp)) else resp
+                         for resp in responses_str]
 
         if self.config.no_think_rl:
             raise ValueError('stop')
@@ -367,12 +380,13 @@ class LLMGenerationManager:
         cur_actions, contents = self.postprocess_predictions(predictions)
         next_obs, dones, valid_action, is_search = [], [], [], []
         
-        search_queries = [content for action, content in zip(cur_actions, contents) if action == 'search']
+        # <search> 와 <search_hyde> 모두 같은 검색 엔진으로 보낸다 (HyDE 는 가설 문서를 쿼리로 쓴다)
+        search_queries = [content for action, content in zip(cur_actions, contents) if action in SEARCH_ACTIONS]
         if do_search:
             search_results = self.batch_search(search_queries)
-            assert len(search_results) == sum([1 for action in cur_actions if action == 'search'])
+            assert len(search_results) == sum([1 for action in cur_actions if action in SEARCH_ACTIONS])
         else:
-            search_results = [''] * sum([1 for action in cur_actions if action == 'search'])
+            search_results = [''] * sum([1 for action in cur_actions if action in SEARCH_ACTIONS])
 
         for i, (action, active) in enumerate(zip(cur_actions, active_mask)):
             
@@ -387,15 +401,13 @@ class LLMGenerationManager:
                     dones.append(1)
                     valid_action.append(1)
                     is_search.append(0)
-                elif action == 'search':
+                elif action in SEARCH_ACTIONS:
                     next_obs.append(f'\n\n<information>{search_results.pop(0).strip()}</information>\n\n')
                     dones.append(0)
                     valid_action.append(1)
                     is_search.append(1)
                 else:
-                    next_obs.append(f'\nMy previous action is invalid. \
-If I want to search, I should put the query between <search> and </search>. \
-If I want to give the final answer, I should put the answer between <answer> and </answer>. Let me try again.\n')
+                    next_obs.append(self._invalid_action_message())
                     dones.append(0)
                     valid_action.append(0)
                     is_search.append(0)
@@ -403,6 +415,19 @@ If I want to give the final answer, I should put the answer between <answer> and
         assert len(search_results) == 0
             
         return next_obs, dones, valid_action, is_search
+
+    def _invalid_action_message(self) -> str:
+        """허용된 검색 행동에 맞춘 안내문."""
+        how = {
+            'search': 'put the query between <search> and </search>',
+            'search_hyde': 'put a hypothetical passage between <search_hyde> and </search_hyde>',
+        }
+        search_hint = ', or '.join(how[a] for a in self.allowed_search)
+        # 시작/끝 문구는 qa_gate 가 채점 전에 이 안내문을 지울 때 쓰는 상수와 같아야 한다
+        return (INVALID_ACTION_START
+                + f'If I want to search, I should {search_hint}. '
+                'If I want to give the final answer, I should put the answer between <answer> and </answer>. '
+                + INVALID_ACTION_END)
 
     def postprocess_predictions(self, predictions: List[Any]) -> Tuple[List[int], List[bool]]:
         """
@@ -419,11 +444,13 @@ If I want to give the final answer, I should put the answer between <answer> and
                 
         for prediction in predictions:
             if isinstance(prediction, str): # for llm output
-                pattern = r'<(search|answer)>(.*?)</\1>'
+                pattern = r'<(search_hyde|search|answer)>(.*?)</\1>'
                 match = re.search(pattern, prediction, re.DOTALL)
                 if match:
                     content = match.group(2).strip()  # Return only the content inside the tags
                     action = match.group(1)
+                    if action in SEARCH_ACTIONS and action not in self.allowed_search:
+                        action = None   # 이 실험에서 허용하지 않는 검색 방식 -> 잘못된 행동
                 else:
                     content = ''
                     action = None
