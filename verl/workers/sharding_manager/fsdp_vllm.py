@@ -15,6 +15,7 @@
 import os
 import logging
 import torch
+from verl.utils.lora import merge_lora_state_dict
 from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp.api import ShardingStrategy, ShardedStateDictConfig, StateDictType, FullStateDictConfig
 from torch.distributed.device_mesh import DeviceMesh
@@ -38,8 +39,10 @@ class FSDPVLLMShardingManager(BaseShardingManager):
                  inference_engine: LLM,
                  model_config,
                  full_params: bool = False,
-                 device_mesh: DeviceMesh = None):
+                 device_mesh: DeviceMesh = None,
+                 lora_scale: float = None):
         self.module = module
+        self.lora_scale = lora_scale   # actor 가 LoRA 면 alpha / r, 아니면 None
         self.inference_engine = inference_engine
         self.model_config = model_config
         self.device_mesh = device_mesh
@@ -69,6 +72,10 @@ class FSDPVLLMShardingManager(BaseShardingManager):
     def __enter__(self):
         log_gpu_memory_usage('Before state_dict() in sharding manager memory', logger=logger)
         params = self.module.state_dict()
+        if self.lora_scale is not None:
+            # peft 이름(base_model.model.*.base_layer.weight, lora_A/B)을 vLLM 이 읽는 HF 이름으로 바꾸고
+            # LoRA 를 합친다 (W + B@A*alpha/r). 안 하면 vLLM 이 LoRA 없이 원래 모델로 생성한다
+            params = merge_lora_state_dict(params, self.lora_scale)
         log_gpu_memory_usage('After state_dict() in sharding manager memory', logger=logger)
         # Copy, not share memory
         load_format = 'hf' if self.full_params else 'dtensor'

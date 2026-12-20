@@ -23,6 +23,9 @@ actor_rollout_ref:
     override_config: { }
     enable_gradient_checkpointing: False
     use_remove_padding: False
+    lora_rank: 0                  # > 0 이면 actor 에 LoRA (기본 가중치는 bf16 으로 얼림). 0 이면 전체 학습
+    lora_alpha: null              # null 이면 lora_rank 와 같게 (scale = alpha / r)
+    target_modules: all-linear    # peft target_modules (lm_head 제외 모든 Linear)
   actor:
     strategy: fsdp  # This is for backward-compatibility
     ppo_mini_batch_size: 256
